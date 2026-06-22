@@ -151,13 +151,6 @@ class AgentChat {
         }
     }
 
-    /**
-     * Sends a message to the agent
-     * @param message The message to send
-     * @returns The agent's response
-     * @throws {ValidationError} If the message is empty
-     * @throws {TruffleError} If the request fails
-     */
     async send(message: string): Promise<string> {
         if (!message?.trim()) {
             throw new ValidationError('Message is required');
@@ -168,32 +161,28 @@ class AgentChat {
             content: message
         };
 
-        this.messages.push(userMessage);
+        // HIGH IQ FIX: Construct current request payload without mutating the local state history early
+        const currentMessages = [...this.messages, userMessage];
 
         const response = await this.client.makeRequest<ChatResponse>(
             `agents/${this.agentId}/chat`,
             'POST',
-            { messages: this.messages }
+            { messages: currentMessages }
         );
 
+        // State is mutated ONLY if the network request resolves successfully
+        this.messages.push(userMessage);
         const assistantMessage = response.message;
         this.messages.push({ role: 'assistant', content: assistantMessage });
         
         return assistantMessage;
     }
 
-    /**
-     * Gets the chat history
-     * @returns A copy of the chat messages
-     */
     getHistory(): ChatMessage[] {
         return [...this.messages];
     }
 
-    /**
-     * Clears the chat history
-     */
     clearHistory(): void {
         this.messages = [];
     }
-} 
+}
