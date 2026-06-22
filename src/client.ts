@@ -134,23 +134,41 @@ export class TruffleAI {
                 body: body ? JSON.stringify(body) : undefined
             });
 
+            // HIGH IQ FIX: Extract response as raw text first to avoid fatal JSON parsing crashes on HTML pages
+            const responseText = await response.text();
+
             if (!response.ok) {
-                const error = await response.json() as { error: string };
+                let errorMessage = 'Request failed';
+                try {
+                    const error = JSON.parse(responseText) as { error: string };
+                    errorMessage = error.error;
+                } catch {
+                    errorMessage = `Server Error (${response.status}): ${responseText || response.statusText}`;
+                }
                 
                 if (response.status === 401) {
-                    throw new AuthenticationError(error.error);
+                    throw new AuthenticationError(errorMessage);
                 }
-                throw new TruffleError(error.error || 'Request failed', response.status);
+                throw new TruffleError(errorMessage, response.status);
             }
 
-            return await response.json() as T;
+            if (!responseText) {
+                return {} as T;
+            }
+
+            try {
+                return JSON.parse(responseText) as T;
+            } catch (e) {
+                throw new TruffleError('Malformatted JSON response from server', response.status);
+            }
         } catch (error) {
             if (error instanceof TruffleError) {
                 throw error;
             }
-            throw new TruffleError('Network error', 0);
+            throw new TruffleError(error instanceof Error ? error.message : 'Network error', 0);
         }
     }
+
 
     /**
      * Initiates a chat session with an agent
