@@ -7,10 +7,44 @@ import {
     TruffleError,
     ValidationError,
     AuthenticationError,
+    RateLimitError,
+    NetworkError,
     DeployResponse,
     LoadAgentResponse,
     NodeFile
 } from './types';
+
+/**
+ * Pulls a human-readable message out of an error response body. Handles the
+ * common JSON shapes ({ error }, { message }, { detail }) — including a
+ * string[]/object[] `detail` as used by FastAPI/pydantic — and returns
+ * undefined when the body is not JSON (e.g. an HTML error page) so the caller
+ * can fall back to the status code.
+ */
+function extractErrorMessage(rawBody: string): string | undefined {
+    if (!rawBody) return undefined;
+    let parsed: unknown;
+    try {
+        parsed = JSON.parse(rawBody);
+    } catch {
+        return undefined;
+    }
+    if (typeof parsed !== 'object' || parsed === null) return undefined;
+    const obj = parsed as Record<string, unknown>;
+    const candidate = obj.error ?? obj.message ?? obj.detail;
+    if (typeof candidate === 'string') return candidate;
+    if (Array.isArray(candidate)) {
+        const parts = candidate
+            .map((item) =>
+                typeof item === 'string'
+                    ? item
+                    : (item as Record<string, unknown> | null)?.msg
+            )
+            .filter((m): m is string => typeof m === 'string');
+        if (parts.length > 0) return parts.join('; ');
+    }
+    return undefined;
+}
 
 /**
  * Main client for interacting with the TruffleAI API
@@ -94,8 +128,6 @@ export class TruffleAI {
             'GET'
         );
 
-        console.log(response);
-        
         if (!response.success) {
             throw new TruffleError('Failed to load agent', 500, response);
         }
@@ -124,8 +156,9 @@ export class TruffleAI {
         method: 'GET' | 'POST' | 'PUT' | 'DELETE',
         body?: unknown
     ): Promise<T> {
+        let response: Response;
         try {
-            const response = await fetch(`${this.baseUrl}/api/v1/${endpoint}`, {
+            response = await fetch(`${this.baseUrl}/api/v1/${endpoint}`, {
                 method,
                 headers: {
                     'Content-Type': 'application/json',
@@ -133,22 +166,41 @@ export class TruffleAI {
                 },
                 body: body ? JSON.stringify(body) : undefined
             });
-
-            if (!response.ok) {
-                const error = await response.json() as { error: string };
-                
-                if (response.status === 401) {
-                    throw new AuthenticationError(error.error);
-                }
-                throw new TruffleError(error.error || 'Request failed', response.status);
-            }
-
-            return await response.json() as T;
         } catch (error) {
-            if (error instanceof TruffleError) {
-                throw error;
+            // Only an actual transport failure (DNS, connection reset, offline)
+            // lands here — an HTTP error status does not reject fetch.
+            throw new NetworkError(error instanceof Error ? error.message : 'Network request failed');
+        }
+
+        // Read the body as text first. The server does not always return JSON on
+        // error (a 500 can be an HTML page), and calling response.json() on that
+        // throws, which previously surfaced every failure as "Network error" with
+        // no status — hiding the real cause.
+        const rawBody = await response.text();
+
+        if (!response.ok) {
+            const message = extractErrorMessage(rawBody) ?? `Request failed with status ${response.status}`;
+            const details = { status: response.status, body: rawBody.slice(0, 2000) };
+            if (response.status === 401) {
+                throw new AuthenticationError(message);
             }
-            throw new TruffleError('Network error', 0);
+            if (response.status === 429) {
+                throw new RateLimitError(message);
+            }
+            throw new TruffleError(message, response.status, details);
+        }
+
+        if (!rawBody) {
+            return {} as T;
+        }
+        try {
+            return JSON.parse(rawBody) as T;
+        } catch {
+            throw new TruffleError(
+                'Expected a JSON response but the body could not be parsed',
+                response.status,
+                { body: rawBody.slice(0, 2000) }
+            );
         }
     }
 
